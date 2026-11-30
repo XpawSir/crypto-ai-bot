@@ -37,7 +37,8 @@ function loadConfig() {
         lengths: [...new Set(lengths)].sort((a, b) => a - b),
         step,
         interval: '1d',
-        strategy: 'trend-ensemble'
+        strategy: 'trend-ensemble',
+        cashRate: (typeof c.cashRate === 'number' && isFinite(c.cashRate)) ? Math.min(0.1, Math.max(0, c.cashRate)) : 0
     };
 }
 
@@ -151,6 +152,13 @@ export async function main() {
         st.source = source;
         if (!st.baseline) st.baseline = ask * (1 + SLIP);
 
+        // Ränta på kontanter (modellerad, som i trendbot.mjs). Upplupen tid sedan förra gången, max 2 dygn per körning.
+        if (cfg.cashRate > 0) {
+            const dtDays = st.lastAccrual ? Math.min(2, Math.max(0, (now - st.lastAccrual) / 86400e3)) : 0;
+            const gain = st.cash > 0 ? st.cash * cfg.cashRate * dtDays / 365 : 0;
+            if (gain > 0) { st.cash += gain; st.interest = (st.interest || 0) + gain; }
+            st.lastAccrual = now;
+        }
         const value = () => st.cash + st.units * bid;
         const sig = targetAt(n, closes, smas, cfg);
         st.target = sig.target;

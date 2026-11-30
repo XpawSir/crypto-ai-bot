@@ -10,6 +10,6 @@
     "BTC-USD",
     "ETH-USD"
   ],
-  "sma": 100,
-  "rebalDays": 1
+  "sma": 150,
+  "rebalDays": 7
 }
