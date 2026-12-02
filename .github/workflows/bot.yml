@@ -25,6 +25,10 @@ jobs:
       - name: Hämta koden
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4     # Node 22 har inbyggd websocket (korttidsboten)
+        with:
+          node-version: 22
+
       - name: Hämta sparat läge från grenen bot-state
         run: |
           mkdir -p state
@@ -39,6 +43,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}   # valfritt: ämne i ntfy-appen för push-notiser
+          # Korttidsboten: används BARA om config-scalp.json har "mode": "live" OCH ALGIZ_LIVE är "yes".
+          # Utan BINANCE_BASE handlar den mot Binance testnet. Nycklarna skrivs aldrig ut i loggen.
+          ALGIZ_LIVE: ${{ secrets.ALGIZ_LIVE }}
+          BINANCE_API_KEY: ${{ secrets.BINANCE_API_KEY }}
+          BINANCE_API_SECRET: ${{ secrets.BINANCE_API_SECRET }}
+          BINANCE_BASE: ${{ secrets.BINANCE_BASE }}
         run: bash bot/loop.sh
 
       - name: Starta nästa körning

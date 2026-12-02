@@ -1626,7 +1626,8 @@ const overview = (function () {
         srv5: { name: 'Trendkorg flera tillgångar', color: '#f472b6', href: '#multi' },
         srv6: { name: 'Veckosparande (DCA)', color: '#38bdf8', href: '#dca' },
         srv8: { name: 'Hävstångstrend 1,5x', color: '#f87171', href: '#lev' },
-        srv9: { name: 'Kombinationsbot', color: '#a78bfa', href: '#combo' }
+        srv9: { name: 'Kombinationsbot', color: '#a78bfa', href: '#combo' },
+        srv10: { name: 'Korttidsbot', color: '#2dd4bf', href: '#scalp' }
     };
     const START = 10000, states = {};
     let lbChart = null, lbSeries = {}, timer = null;
@@ -2000,7 +2001,185 @@ const newsView = (function () {
     window.addEventListener('hashchange', function () { if (location.hash === '#news') load(); });
     return { load: load };
 })();
-const serverPanels = [makeServerPanel('srv', 'btceth.json'), makeServerPanel('srv2', 'voltrend.json'), makeServerPanel('srv3', 'rotation.json'), makeServerPanel('srv4', 'ensemble.json', trendView.render), makeServerPanel('srv5', 'multi.json'), makeServerPanel('srv6', 'dca.json'), makeServerPanel('srv7', 'stocks.json', function (st) { stocksView(st); }), makeServerPanel('srv8', 'lev.json'), makeServerPanel('srv9', 'combo.json')];
+// ---------- Korttidsboten: positioner med tid i affär, live-resultat, historik och inställningar ----------
+// Botens läge laddas upp var 10:e minut, men priser, tid i affär och orealiserat resultat räknas om
+// här i webbläsaren var 10:e sekund (samma kostnadsmodell som boten: slippage + avgift vid sälj).
+const scalpView = (function () {
+    const PRICE_API = 'https://data-api.binance.vision/api/v3/ticker/bookTicker?symbols=';
+    let last = null, live = {}, liveAt = 0, timer = null, formFilled = false;
+    const $ = function (id) { return document.getElementById(id); };
+    const coinName = function (s) { return String(s).replace('USDT', ''); };
+    const td = function (tr, text, cls) { const c = document.createElement('td'); c.textContent = text; if (cls) c.className = cls; tr.appendChild(c); return c; };
+    const pct = function (v, d) { return (v * 100).toFixed(d === undefined ? 1 : d).replace('.', ',') + ' %'; };
+    const mins = function (m) { m = Math.max(0, Math.round(m)); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
+
+    function tile(box, label, value, cls) {
+        const d = document.createElement('div'); d.className = 'tile p-3';
+        const l = document.createElement('span'); l.className = 'text-gray-400 text-[10px] block'; l.textContent = label;
+        const v = document.createElement('span'); v.className = 'stat-val ' + (cls || 'text-white'); v.textContent = value;
+        d.appendChild(l); d.appendChild(v); box.appendChild(d);
+    }
+
+    function renderOpen() {
+        const body = $('sc-open'); if (!body || !last) return;
+        const c = last.config || {}, list = last.openPositions || [], now = Date.now();
+        body.textContent = '';
+        if (!list.length) { const tr = document.createElement('tr'); td(tr, 'Inga öppna positioner. Boten väntar på en signal som klarar kostnaderna.').colSpan = 7; body.appendChild(tr); }
+        let totalU = 0;
+        list.forEach(function (p) {
+            const px = live[p.symbol] || p.price;
+            const value = p.qty * px * (1 - (c.slippage || 0)) * (1 - (c.fee || 0));
+            const u = typeof p.cost === 'number' ? value - p.cost : p.unrealized; totalU += u;
+            const held = (now - Date.parse(p.entryT)) / 60000, maxM = p.maxMinutes || c.maxHoldMin || 240;
+            const tr = document.createElement('tr');
+            td(tr, coinName(p.symbol) + (p.trailing ? ' · släp' : ''));
+            td(tr, priceTxt(p.entry)); td(tr, priceTxt(px)); td(tr, priceTxt(p.stop)); td(tr, priceTxt(p.tp));
+            const tc = td(tr, mins(held) + ' av ' + mins(maxM));
+            const bar = document.createElement('div'); bar.style.cssText = 'height:3px;border-radius:2px;margin-top:3px;background:rgba(148,163,184,.25)';
+            const fill = document.createElement('div'); const f = Math.min(1, held / maxM);
+            fill.style.cssText = 'height:3px;border-radius:2px;width:' + (f * 100).toFixed(0) + '%;background:' + (f > 0.8 ? '#f87171' : '#34d399');
+            bar.appendChild(fill); tc.appendChild(bar);
+            td(tr, money(u, true) + ' (' + pct(u / p.cost) + ')', u >= 0 ? 'text-emerald-400' : 'text-red-400');
+            body.appendChild(tr);
+        });
+        const lv = $('sc-live');
+        if (lv) lv.textContent = list.length ? '· live ' + money(totalU, true) + (liveAt ? ', priser ' + ago(new Date(liveAt).toISOString()) : '') : '';
+    }
+
+    async function pollPrices() {
+        const syms = (last && last.openPositions || []).map(function (p) { return p.symbol; });
+        if (!syms.length || location.hash !== '#scalp') return;
+        try {
+            const r = await fetch(PRICE_API + encodeURIComponent(JSON.stringify(syms)), { cache: 'no-store' });
+            if (!r.ok) return;
+            (await r.json()).forEach(function (d) { live[d.symbol] = +d.bidPrice; });
+            liveAt = Date.now();
+        } catch (e) { /* visar senaste kända pris */ }
+        renderOpen();
+    }
+
+    function renderHistory(st) {
+        const body = $('sc-hist'); if (!body) return;
+        const sells = (st.trades || []).filter(function (t) { return t.side === 'sell'; }).slice(-50).reverse();
+        body.textContent = '';
+        if (!sells.length) { const tr = document.createElement('tr'); td(tr, 'Inga avslutade affärer än.').colSpan = 7; body.appendChild(tr); return; }
+        sells.forEach(function (t) {
+            const tr = document.createElement('tr');
+            td(tr, String(t.t).slice(5, 16).replace('T', ' '));
+            td(tr, coinName(t.symbol)); td(tr, priceTxt(t.entry) + ' → ' + priceTxt(t.price));
+            td(tr, mins(t.holdMin || 0)); td(tr, t.reason || ''); td(tr, money(t.fees || 0));
+            td(tr, money(t.pnl || 0, true), t.pnl >= 0 ? 'text-emerald-400' : 'text-red-400');
+            body.appendChild(tr);
+        });
+    }
+
+    function renderMetrics(st) {
+        const box = $('sc-metrics'); if (!box) return; box.textContent = '';
+        const m = st.metrics || {};
+        tile(box, 'Profit factor', m.trades ? (isFinite(m.profitFactor) ? m.profitFactor.toFixed(2).replace('.', ',') : '∞') : '-', m.profitFactor >= 1 ? 'text-emerald-400' : 'text-white');
+        tile(box, 'Snittvinst / snittförlust', m.trades ? money(m.avgWin || 0) + ' / ' + money(Math.abs(m.avgLoss || 0)) : '-');
+        tile(box, 'Största nedgång', typeof m.maxDrawdown === 'number' ? pct(m.maxDrawdown) : '-', 'text-red-400');
+        tile(box, 'Avgifter betalda', money(m.feesPaid || 0));
+        const r = $('sc-risk'), s = st.status || {}, c = st.config || {};
+        if (r) {
+            const parts = [
+                (s.mode === 'live' ? 'LIVE' : 'Paper') + ' · data via ' + (s.feed === 'websocket' ? 'websocket' : 'REST'),
+                'idag ' + money(s.dayPnl || 0, true) + ' av gränsen −' + pct(c.dailyLossPct || 0),
+                s.haltedToday ? 'DAGSGRÄNS NÅDD – pausad till nästa dygn (UTC)' : null,
+                s.cooldownUntil ? 'paus efter förlustsvit till ' + new Date(s.cooldownUntil).toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' }) : null,
+                'risk ' + pct(c.riskPct || 0, 2) + '/affär · max ' + c.maxConcurrent + ' samtidigt · högst ' + mins(c.maxHoldMin || 0) + ' i en affär'
+            ].filter(Boolean);
+            r.textContent = parts.join(' · ');
+            r.className = 'mt-3 tile p-3 text-[11px] font-mono ' + (s.haltedToday || s.cooldownUntil ? 'text-yellow-400' : 'text-gray-300');
+        }
+        const mk = $('sc-markets');
+        if (mk) {
+            mk.textContent = '';
+            (st.marketsView || []).forEach(function (q) {
+                const row = document.createElement('div'); row.className = 'tile px-3 py-2 flex items-center justify-between gap-3 text-[11px] font-mono';
+                const a = document.createElement('span'); a.className = 'text-white font-semibold'; a.textContent = coinName(q.symbol);
+                const b = document.createElement('span'); b.className = 'text-gray-300'; b.textContent = (q.price ? priceTxt(q.price) : '-') + (typeof q.spreadPct === 'number' ? ' · spread ' + q.spreadPct.toFixed(3) + '%' : '') + (q.quoteVol24h ? ' · $' + Math.round(q.quoteVol24h / 1e6) + ' M/dygn' : '');
+                const d = document.createElement('span'); d.className = /^utbrott/.test(q.decision) ? 'text-emerald-400' : 'text-gray-500'; d.textContent = q.decision || '';
+                row.appendChild(a); row.appendChild(b); row.appendChild(d); mk.appendChild(row);
+            });
+        }
+    }
+
+    // Inställningsformulär. pct = visas i procent men sparas som andel.
+    const FIELDS = [
+        ['enabled', 'Boten på', 'bool'],
+        ['riskPct', 'Risk per affär (% av kapitalet)', 'pct', 0.05, 2, 0.05],
+        ['maxConcurrent', 'Max samtidiga positioner', 'int', 1, 5, 1],
+        ['dailyLossPct', 'Dagsgräns, förlust (%)', 'pct', 0.2, 10, 0.1],
+        ['maxConsecLosses', 'Förluster i rad innan paus', 'int', 1, 10, 1],
+        ['cooldownMin', 'Paus efter förlustsvit (min)', 'int', 0, 1440, 5],
+        ['maxHoldMin', 'Längsta tid i en affär (min, högst 360)', 'int', 15, 360, 5],
+        ['staleMin', 'Stäng om den står still efter (min)', 'int', 10, 360, 5],
+        ['slAtr', 'Stop-loss (x ATR)', 'num', 0.5, 5, 0.1],
+        ['tpAtr', 'Vinstmål (x ATR)', 'num', 0.5, 10, 0.1],
+        ['trailStartR', 'Släpande stop startar vid (R)', 'num', 0.3, 5, 0.1],
+        ['trailAtr', 'Släpande stop avstånd (x ATR)', 'num', 0.3, 5, 0.1],
+        ['minNetRR', 'Minsta belöning/risk efter kostnader', 'num', 0.5, 5, 0.1],
+        ['maxSpreadPct', 'Största spread (%)', 'pct', 0.005, 0.5, 0.005],
+        ['fee', 'Avgift per sida (%)', 'pct', 0, 0.5, 0.01],
+        ['slippage', 'Slippage per sida (%)', 'pct', 0, 0.5, 0.01]
+    ];
+    const SYMS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'ADAUSDT', 'DOGEUSDT', 'LINKUSDT', 'LTCUSDT', 'AVAXUSDT', 'DOTUSDT', 'TRXUSDT'];
+    function fillForm(c) {
+        const f = $('sc-form'); if (!f || formFilled) return; formFilled = true; f.textContent = '';
+        FIELDS.forEach(function (x) {
+            const lab = document.createElement('label'); lab.className = 'tile p-2 flex items-center justify-between gap-2';
+            const t = document.createElement('span'); t.className = 'text-gray-300'; t.textContent = x[1];
+            const inp = document.createElement('input'); inp.name = x[0];
+            if (x[2] === 'bool') { inp.type = 'checkbox'; inp.checked = c[x[0]] !== false; }
+            else {
+                inp.type = 'number'; inp.min = x[3]; inp.max = x[4]; inp.step = x[5];
+                inp.value = x[2] === 'pct' ? +(c[x[0]] * 100).toFixed(4) : c[x[0]];
+                inp.className = 'w-24 bg-transparent border border-gray-700 rounded px-2 py-1 text-right text-white';
+            }
+            lab.appendChild(t); lab.appendChild(inp); f.appendChild(lab);
+        });
+        const sy = document.createElement('div'); sy.className = 'tile p-2 md:col-span-2';
+        const st = document.createElement('div'); st.className = 'text-gray-300 mb-1'; st.textContent = 'Valutor';
+        sy.appendChild(st);
+        SYMS.forEach(function (s) {
+            const l = document.createElement('label'); l.className = 'mr-3 inline-flex items-center gap-1';
+            const i = document.createElement('input'); i.type = 'checkbox'; i.name = 'sym'; i.value = s; i.checked = (c.symbols || []).indexOf(s) !== -1;
+            l.appendChild(i); l.appendChild(document.createTextNode(coinName(s))); sy.appendChild(l);
+        });
+        f.appendChild(sy);
+    }
+    async function save() {
+        const msg = $('sc-save-msg'), f = $('sc-form'), out = { symbols: [] };
+        FIELDS.forEach(function (x) {
+            const i = f.elements[x[0]]; if (!i) return;
+            if (x[2] === 'bool') out[x[0]] = i.checked;
+            else { const v = parseFloat(i.value); if (isFinite(v)) out[x[0]] = x[2] === 'pct' ? v / 100 : v; }
+        });
+        f.querySelectorAll('input[name="sym"]:checked').forEach(function (i) { out.symbols.push(i.value); });
+        if (!out.symbols.length) { msg.textContent = 'Välj minst en valuta.'; return; }
+        msg.textContent = 'Sparar…';
+        try {
+            const user = auth.currentUser; if (!user) throw new Error('inte inloggad');
+            const token = await user.getIdToken();
+            const r = await fetch('/api/scalp-config', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ config: out }) });
+            const j = await r.json().catch(function () { return {}; });
+            if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+            msg.textContent = 'Sparat. Boten läser de nya inställningarna inom ca 10 minuter.';
+            formFilled = false; fillForm(j.config); formFilled = true;
+        } catch (e) { msg.textContent = 'Kunde inte spara: ' + e.message; }
+    }
+    const btn = $('sc-save'); if (btn) btn.addEventListener('click', save);
+
+    function render(st) {
+        last = st; live = {};
+        renderMetrics(st); renderHistory(st); renderOpen(); fillForm(st.config || {});
+        if (!timer) { timer = setInterval(function () { pollPrices(); renderOpen(); }, 10000); pollPrices(); }
+    }
+    window.addEventListener('hashchange', function () { if (location.hash === '#scalp') pollPrices(); });
+    return { render: render };
+})();
+const serverPanels = [makeServerPanel('srv', 'btceth.json'), makeServerPanel('srv2', 'voltrend.json'), makeServerPanel('srv3', 'rotation.json'), makeServerPanel('srv4', 'ensemble.json', trendView.render), makeServerPanel('srv5', 'multi.json'), makeServerPanel('srv6', 'dca.json'), makeServerPanel('srv7', 'stocks.json', function (st) { stocksView(st); }), makeServerPanel('srv8', 'lev.json'), makeServerPanel('srv9', 'combo.json'), makeServerPanel('srv10', 'scalp.json', scalpView.render)];
 function loadServerBot() { serverPanels.forEach(function (p) { p.load(); }); }
 
 // ---------- Logga ut ----------

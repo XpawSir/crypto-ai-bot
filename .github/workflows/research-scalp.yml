@@ -1,0 +1,37 @@
+name: Research korttidsbot (backtest)
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Antal dagar historik (1m-candles)"
+        default: "60"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crypto-research-scalp
+  cancel-in-progress: false
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Kör testerna först
+        run: node --test test/*.test.mjs
+      - name: Kör backtestet
+        run: node bot/scalp-backtest.mjs "${{ github.event.inputs.days }}"
+      - name: Lägg rapporten på grenen research-report (övriga rapporter behålls)
+        run: |
+          rm -rf rep && git clone -q --depth=1 --branch research-report "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" rep
+          cp research-out/REPORT-SCALP.md research-out/scalp-backtest.json rep/
+          cd rep
+          git add REPORT-SCALP.md scalp-backtest.json
+          git -c user.name="crypto-bot" -c user.email="crypto-bot@users.noreply.github.com" commit -q -m "research scalp $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "Ingen ändring"
+          git push -q origin research-report
