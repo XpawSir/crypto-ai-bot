@@ -24,14 +24,33 @@ save_state() {
     ) || echo "::warning::Kunde inte spara läget den här rundan"
 }
 
+# Korttidsboten (bot/scalpbot.mjs) körs som en egen process genom hela körningen, eftersom
+# var 10:e minut är för glest för affärer på 15 min – några timmar. Kraschar den startas den om nästa runda.
+SCALP_PID=""
+start_scalp() {
+    local left=$(( ROUNDS * EVERY - 120 - ($(date +%s) - LOOP_START) ))
+    [ $left -gt 300 ] || return 0
+    SCALP_RUN_SECONDS=$left node bot/scalpbot.mjs >> log-scalp.txt 2>&1 &
+    SCALP_PID=$!
+    echo "Korttidsboten startad (pid $SCALP_PID, $((left / 60)) min)"
+}
+LOOP_START=$(date +%s)
+
 for i in $(seq 1 "$ROUNDS"); do
     start=$(date +%s)
     echo "=== Runda $i av $ROUNDS ($(date -u +%H:%M) UTC) ==="
     # senaste bot-koden och inställningarna från main (workflow-filen själv byts först vid nästa körning)
     if git fetch -q --depth=1 origin main 2>/dev/null; then git checkout -q FETCH_HEAD -- bot/ 2>/dev/null || true; fi
+    if [ -z "$SCALP_PID" ] || ! kill -0 "$SCALP_PID" 2>/dev/null; then start_scalp; fi
     bash bot/run-all.sh
+    echo "::group::scalp"; tail -n 40 log-scalp.txt 2>/dev/null; : > log-scalp.txt; echo "::endgroup::"
     save_state
     [ "$i" -lt "$ROUNDS" ] || break
     left=$(( EVERY - ($(date +%s) - start) ))
     [ $left -gt 0 ] && sleep $left
 done
+# Låt korttidsboten spara och avsluta snyggt innan läget sparas en sista gång.
+if [ -n "$SCALP_PID" ] && kill -0 "$SCALP_PID" 2>/dev/null; then
+    kill -TERM "$SCALP_PID"; for _ in $(seq 1 30); do kill -0 "$SCALP_PID" 2>/dev/null || break; sleep 1; done
+    save_state
+fi
